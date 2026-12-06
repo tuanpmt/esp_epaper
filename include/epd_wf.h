@@ -75,6 +75,16 @@ int epd_wf_action(const epd_wf_phases_t *w, int phase, int from, int to);
 // 64K table for one phase (lut 4-byte aligned): index (cur_byte << 8) | next_byte, both two 4 bpp
 // pixels (high nibble left); value = 4 bus bits, left pixel in bits 3:2.
 void epd_wf_pair_lut(const epd_wf_phases_t *w, int phase, uint8_t *lut);
+// The same table split in 256 rows of 256 B (each 4-byte aligned): rows[c][n] == lut[(c << 8) | n].
+// The rows can live in different memories: the hot ones in internal RAM, the cold ones in PSRAM.
+#define EPD_WF_PAIR_ROWS 256
+#define EPD_WF_PAIR_ROW_SIZE 256u
+void epd_wf_pair_lut_rows(const epd_wf_phases_t *w, int phase, uint8_t *const *rows);
+// Cold row: cur byte c holds two pixels 8..14 levels apart. Error diffusion
+// and antialiasing make such neighbours rare in real frames; black/white
+// edges (0x0F, 0xF0, what DU leaves behind) stay hot. 70 of the 256 rows.
+#define EPD_WF_PAIR_ROWS_COLD 70
+bool epd_wf_pair_row_cold(uint32_t c);
 // One phase for the panel rectangle band (x and w multiples of 4 pixels):
 // writes only the bus bytes inside the band. Bytes outside it are untouched
 // (the caller zeroes the buffer once per refresh, so they never drive).
@@ -92,6 +102,9 @@ bool epd_wf_phase_same(const epd_wf_phases_t *w, int a, int b);
 void epd_wf_pair_plane(const uint8_t *cur, const uint8_t *next, size_t plane_stride, uint16_t *pp, epd_rect_t band);
 void epd_wf_phase_pp(const uint8_t *lut, const uint16_t *pp, size_t pp_stride, uint8_t *out, size_t out_stride,
                      epd_rect_t band);
+// epd_wf_phase_pp through a row table (epd_wf_pair_lut_rows): one more load per entry
+void epd_wf_phase_pp_rows(const uint8_t *const *rows, const uint16_t *pp, size_t pp_stride, uint8_t *out,
+                          size_t out_stride, epd_rect_t band);
 void epd_wf_phase2_pp(const uint8_t *lut_a, const uint8_t *lut_b, const uint16_t *pp, size_t pp_stride,
                       uint8_t *out_a, uint8_t *out_b, size_t out_stride, epd_rect_t band);
 // Transition plane: one byte per pixel, (from << 4) | to, built once per
@@ -121,6 +134,7 @@ epd_wf_rule_t epd_wf_rule_for(epd_mode_t m, epd_wf_kind_t k);
 // One phase of the table with the rule applied: d[to][from / 4], table format
 void epd_wf_phase_data(const epd_wf_phases_t *w, int phase, epd_wf_rule_t r, uint8_t d[EPD_WF_LEVELS][4]);
 void epd_wf_pair_lut_rule(const epd_wf_phases_t *w, int phase, epd_wf_rule_t r, uint8_t *lut);
+void epd_wf_pair_lut_rule_rows(const epd_wf_phases_t *w, int phase, epd_wf_rule_t r, uint8_t *const *rows);
 bool epd_wf_phase_same_rule(const epd_wf_phases_t *w, epd_wf_rule_t r, int a, int b);
 // Per level, the pixels of the band whose level does not change (from the
 // pair plane). Both take band.x and band.w even.
@@ -130,6 +144,8 @@ epd_rect_t epd_wf_changed_box(const uint16_t *pp, size_t pp_stride, epd_rect_t b
 
 typedef void (*epd_wf_pp_kernel_t)(const uint8_t *lut, const uint16_t *pp, size_t pp_stride, uint8_t *out,
                                    size_t out_stride, epd_rect_t band);
+typedef void (*epd_wf_pp_rows_kernel_t)(const uint8_t *const *rows, const uint16_t *pp, size_t pp_stride,
+                                        uint8_t *out, size_t out_stride, epd_rect_t band);
 
 // One refresh through the pair-plane path: builds the rule's LUT when the
 // phase needs a new one, runs the kernel, and counts the drive the LUT gives
@@ -142,6 +158,8 @@ typedef struct {
     size_t pp_stride;
     epd_rect_t band;
     epd_wf_pp_kernel_t kernel;
+    uint8_t *const *rows;       // split LUT (epd_wf_job_begin_rows): used instead of lut
+    epd_wf_pp_rows_kernel_t kernel_rows;
     int lut_phase;              // phase the LUT holds, -1: none
     uint32_t hist[EPD_WF_LEVELS];
     uint32_t phase_idle, phase_hold;    // of the last computed phase
@@ -151,6 +169,9 @@ typedef struct {
 
 void epd_wf_job_begin(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t rule, uint8_t *lut,
                       const uint16_t *pp, size_t pp_stride, epd_rect_t band, epd_wf_pp_kernel_t kernel);
+// Same job on a split LUT (epd_wf_pair_lut_rows)
+void epd_wf_job_begin_rows(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t rule, uint8_t *const *rows,
+                           const uint16_t *pp, size_t pp_stride, epd_rect_t band, epd_wf_pp_rows_kernel_t kernel);
 // Phase bus bytes into out. false: same bytes as the previous phase (out
 // untouched; scan the previous buffer again). Counts the phase either way.
 bool epd_wf_job_phase(epd_wf_job_t *j, int phase, uint8_t *out, size_t out_stride);

@@ -11,12 +11,13 @@
 #include "esp_timer.h"
 #include "epd_wf_mt.h"
 
-typedef enum { J_PHASE, J_PHASE2, J_PHASE_PP, J_PHASE2_PP, J_PHASE_TP, J_PAIR_PLANE, J_PAIR_PLANE_BIN, J_TRANS_PLANE } kind_t;
+typedef enum { J_PHASE, J_PHASE2, J_PHASE_PP, J_PHASE2_PP, J_PHASE_PP_ROWS, J_PHASE_TP, J_PAIR_PLANE, J_PAIR_PLANE_BIN, J_TRANS_PLANE } kind_t;
 
 typedef struct {
     kind_t kind;
     const uint8_t *lut_a, *lut_b, *cur, *next;
     const uint8_t (*tabs)[256];
+    const uint8_t *const *rows;
     const uint16_t *pp_in;
     const uint8_t *tp_in;
     uint16_t *pp_out;
@@ -46,6 +47,9 @@ static void run_job(const job_t *j)
         break;
     case J_PHASE2_PP:
         epd_wf_phase2_pp(j->lut_a, j->lut_b, j->pp_in, j->ps, j->out_a, j->out_b, j->os, j->band);
+        break;
+    case J_PHASE_PP_ROWS:
+        epd_wf_phase_pp_rows(j->rows, j->pp_in, j->ps, j->out_a, j->os, j->band);
         break;
     case J_PHASE_TP:
         epd_wf_phase_tp(j->tabs, j->tp_in, j->ps, j->out_a, j->os, j->band);
@@ -136,6 +140,13 @@ void epd_wf_mt_phase2(const uint8_t *lut_a, const uint8_t *lut_b, const uint8_t 
 {
     split((job_t){.kind = J_PHASE2, .lut_a = lut_a, .lut_b = lut_b, .cur = cur, .next = next, .out_a = out_a,
                   .out_b = out_b, .ps = plane_stride, .os = out_stride, .band = band});
+}
+
+void epd_wf_mt_phase_pp_rows(const uint8_t *const *rows, const uint16_t *pp, size_t pp_stride, uint8_t *out,
+                             size_t out_stride, epd_rect_t band)
+{
+    split((job_t){.kind = J_PHASE_PP_ROWS, .rows = rows, .pp_in = pp, .out_a = out, .ps = pp_stride,
+                  .os = out_stride, .band = band});
 }
 
 void epd_wf_mt_phase_pp(const uint8_t *lut, const uint16_t *pp, size_t pp_stride, uint8_t *out, size_t out_stride,

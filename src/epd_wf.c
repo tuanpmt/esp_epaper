@@ -13,7 +13,8 @@ int epd_wf_action(const epd_wf_phases_t *w, int phase, int from, int to)
 
 // Built 32 bits at a time: for a fixed cur byte c and next high nibble h the
 // 16 entries n = (h << 4) | l differ only in the right pixel's bits.
-void epd_wf_pair_lut(const epd_wf_phases_t *w, int phase, uint8_t *lut)
+// rows == NULL: one contiguous 64K table at lut; else row c at rows[c]
+static void pair_lut_build(const epd_wf_phases_t *w, int phase, uint8_t *lut, uint8_t *const *rows)
 {
     uint8_t act[EPD_WF_LEVELS][EPD_WF_LEVELS];    // [from][to]
     for (int from = 0; from < EPD_WF_LEVELS; from++) {
@@ -31,8 +32,8 @@ void epd_wf_pair_lut(const epd_wf_phases_t *w, int phase, uint8_t *lut)
             right[from][q] = v;
         }
     }
-    uint32_t *out = (uint32_t *)(void *)lut;
     for (int c = 0; c < 256; c++) {
+        uint32_t *out = (uint32_t *)(void *)(rows ? rows[c] : lut + ((size_t)c << 8));
         const uint8_t *l = act[c >> 4];
         const uint32_t *r = right[c & 15];
         for (int h = 0; h < 16; h++) {
@@ -43,6 +44,23 @@ void epd_wf_pair_lut(const epd_wf_phases_t *w, int phase, uint8_t *lut)
             *out++ = base | r[3];
         }
     }
+}
+
+void epd_wf_pair_lut(const epd_wf_phases_t *w, int phase, uint8_t *lut)
+{
+    pair_lut_build(w, phase, lut, NULL);
+}
+
+void epd_wf_pair_lut_rows(const epd_wf_phases_t *w, int phase, uint8_t *const *rows)
+{
+    pair_lut_build(w, phase, NULL, rows);
+}
+
+bool epd_wf_pair_row_cold(uint32_t c)
+{
+    const int a = (int)((c >> 4) & 15), b = (int)(c & 15);
+    const int d = a > b ? a - b : b - a;
+    return d >= 8 && d != 15;
 }
 
 bool epd_wf_phase_same(const epd_wf_phases_t *w, int a, int b)
@@ -326,6 +344,44 @@ void epd_wf_phase2_pp(const uint8_t *lut_a, const uint8_t *lut_b, const uint16_t
     }
 }
 
+// Same as PP_BYTE through the row table: entry e = (c << 8) | n is rows[c][n]
+#define ROW_AT(rows, e) ((uint32_t)(rows)[((e) >> 8) & 0xFFu][(e) & 0xFFu])
+#define PP_BYTE_ROWS(rows, w) ((ROW_AT(rows, (w)) << 4) | ROW_AT(rows, (w) >> 16))
+
+void epd_wf_phase_pp_rows(const uint8_t *const *rows, const uint16_t *pp, size_t pp_stride, uint8_t *out,
+                          size_t out_stride, epd_rect_t band)
+{
+    if (band.w <= 0 || band.h <= 0) {
+        return;
+    }
+    const size_t bytes = (size_t)band.w / 4;
+    for (int y = band.y; y < band.y + band.h; y++) {
+        const uint16_t *p = pp + (size_t)y * pp_stride + (size_t)band.x / 2;
+        uint8_t *o = out + (size_t)y * out_stride + (size_t)band.x / 4;
+        size_t i = 0;
+        for (; i < bytes && (((uintptr_t)o & 3) || ((uintptr_t)p & 3)); i++) {
+            *o++ = (uint8_t)((ROW_AT(rows, p[0]) << 4) | ROW_AT(rows, p[1]));
+            p += 2;
+        }
+        if (!((uintptr_t)p & 3)) {
+            const uint32_t *pw = (const uint32_t *)(const void *)p;
+            uint32_t *ow = (uint32_t *)(void *)o;
+            for (; i + 4 <= bytes; i += 4) {
+                const uint32_t w0 = pw[0], w1 = pw[1], w2 = pw[2], w3 = pw[3];
+                pw += 4;
+                *ow++ = PP_BYTE_ROWS(rows, w0) | (PP_BYTE_ROWS(rows, w1) << 8) | (PP_BYTE_ROWS(rows, w2) << 16) |
+                        (PP_BYTE_ROWS(rows, w3) << 24);
+            }
+            p = (const uint16_t *)pw;
+            o = (uint8_t *)ow;
+        }
+        for (; i < bytes; i++) {
+            *o++ = (uint8_t)((ROW_AT(rows, p[0]) << 4) | ROW_AT(rows, p[1]));
+            p += 2;
+        }
+    }
+}
+
 void epd_wf_commit(uint8_t *cur, const uint8_t *next, size_t plane_stride, epd_rect_t band)
 {
     if (band.w <= 0 || band.h <= 0) {
@@ -580,6 +636,14 @@ void epd_wf_pair_lut_rule(const epd_wf_phases_t *w, int phase, epd_wf_rule_t r, 
     epd_wf_pair_lut(&one, 0, lut);
 }
 
+void epd_wf_pair_lut_rule_rows(const epd_wf_phases_t *w, int phase, epd_wf_rule_t r, uint8_t *const *rows)
+{
+    uint8_t d[EPD_WF_LEVELS][4];
+    epd_wf_phase_data(w, phase, r, d);
+    const epd_wf_phases_t one = {.phases = 1, .lut = &d[0][0]};
+    epd_wf_pair_lut_rows(&one, 0, rows);
+}
+
 bool epd_wf_phase_same_rule(const epd_wf_phases_t *w, epd_wf_rule_t r, int a, int b)
 {
     uint8_t da[EPD_WF_LEVELS][4], db[EPD_WF_LEVELS][4];
@@ -663,25 +727,46 @@ void epd_wf_job_begin(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t r
     epd_wf_same_hist(pp, pp_stride, band, j->hist);
 }
 
+void epd_wf_job_begin_rows(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t rule, uint8_t *const *rows,
+                           const uint16_t *pp, size_t pp_stride, epd_rect_t band, epd_wf_pp_rows_kernel_t kernel)
+{
+    epd_wf_job_begin(j, w, rule, NULL, pp, pp_stride, band, NULL);
+    j->rows = rows;
+    j->kernel_rows = kernel;
+}
+
+static inline uint32_t job_lut_at(const epd_wf_job_t *j, uint32_t e)
+{
+    return j->rows ? j->rows[e >> 8][e & 0xFFu] : j->lut[e];
+}
+
 bool epd_wf_job_phase(epd_wf_job_t *j, int phase, uint8_t *out, size_t out_stride)
 {
     const bool reuse = phase > 0 && epd_wf_phase_same_rule(j->w, j->rule, phase, phase - 1);
     if (!reuse) {
         if (j->lut_phase < 0 || !epd_wf_phase_same_rule(j->w, j->rule, phase, j->lut_phase)) {
-            epd_wf_pair_lut_rule(j->w, phase, j->rule, j->lut);
+            if (j->rows) {
+                epd_wf_pair_lut_rule_rows(j->w, phase, j->rule, j->rows);
+            } else {
+                epd_wf_pair_lut_rule(j->w, phase, j->rule, j->lut);
+            }
             j->lut_phase = phase;
         }
         // Read back from the LUT the kernel uses: entry (g g, g g) holds the
         // code of a pixel that stays at level g
         j->phase_idle = 0;
-        j->phase_hold = j->lut[0] & 3 ? j->hist[0] : 0;
+        j->phase_hold = job_lut_at(j, 0) & 3 ? j->hist[0] : 0;
         for (int g = 1; g < EPD_WF_LEVELS; g++) {
             const uint32_t b = (uint32_t)g * 0x11u;
-            if (j->lut[(b << 8) | b] & 3) {
+            if (job_lut_at(j, (b << 8) | b) & 3) {
                 j->phase_idle += j->hist[g];
             }
         }
-        j->kernel(j->lut, j->pp, j->pp_stride, out, out_stride, j->band);
+        if (j->rows) {
+            j->kernel_rows((const uint8_t *const *)j->rows, j->pp, j->pp_stride, out, out_stride, j->band);
+        } else {
+            j->kernel(j->lut, j->pp, j->pp_stride, out, out_stride, j->band);
+        }
     }
     j->idle_drive += j->phase_idle;
     j->black_hold += j->phase_hold;

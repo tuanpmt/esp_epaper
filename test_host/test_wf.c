@@ -245,6 +245,71 @@ static void test_wf_pair_plane_kernel_matches(void)
     }
 }
 
+// Split LUT (hot rows internal, cold rows in PSRAM on the Plus): rows scattered
+// in two pools give the same LUT, bus bytes and job counters as the 64K table
+static _Alignas(4) uint8_t s_hot[EPD_WF_PAIR_ROWS - EPD_WF_PAIR_ROWS_COLD][EPD_WF_PAIR_ROW_SIZE];
+static _Alignas(4) uint8_t s_cold[EPD_WF_PAIR_ROWS_COLD][EPD_WF_PAIR_ROW_SIZE];
+static uint8_t *s_rows[EPD_WF_PAIR_ROWS];
+
+static void rows_setup(void)
+{
+    int h = 0, c = 0;
+    for (int r = 0; r < EPD_WF_PAIR_ROWS; r++) {
+        s_rows[r] = epd_wf_pair_row_cold((uint32_t)r) ? s_cold[c++] : s_hot[h++];
+    }
+    CHECK(c == EPD_WF_PAIR_ROWS_COLD);
+    CHECK(h == EPD_WF_PAIR_ROWS - EPD_WF_PAIR_ROWS_COLD);
+    CHECK(!epd_wf_pair_row_cold(0x0F) && !epd_wf_pair_row_cold(0xF0) && !epd_wf_pair_row_cold(0x77));
+    CHECK(epd_wf_pair_row_cold(0x08) && epd_wf_pair_row_cold(0xE1) && !epd_wf_pair_row_cold(0x07));
+}
+
+static void test_wf_pair_lut_rows_match(void)
+{
+    rows_setup();
+    const epd_wf_phases_t *gc = &EPD_WF_E0470.ranges[0].w[EPD_WF_GC16];
+    for (int f = 0; f < gc->phases; f += 7) {
+        epd_wf_pair_lut_rule(gc, f, EPD_WF_SKIP_SAME, s_lut);
+        epd_wf_pair_lut_rule_rows(gc, f, EPD_WF_SKIP_SAME, s_rows);
+        int bad = 0;
+        for (uint32_t e = 0; e < EPD_WF_PAIR_LUT_SIZE; e++) {
+            bad += s_rows[e >> 8][e & 0xFF] != s_lut[e];
+        }
+        CHECK(bad == 0);
+    }
+    epd_wf_pair_lut(gc, 20, s_lut);
+    epd_wf_pair_lut_rows(gc, 20, s_rows);
+    const epd_rect_t bands[] = {{0, 0, RW, RH}, {4, 1, 1204, 5}, {8, 2, 20, 3}, {12, 0, 4, 2}, {1212, 3, 4, 4},
+                                {28, 5, 1000, 9}};
+    for (size_t k = 0; k < sizeof(bands) / sizeof(bands[0]); k++) {
+        epd_wf_pair_plane(r_cur, r_next, RPS, r_pp, bands[k]);
+        memset(r_a, 0x5A, sizeof(r_a));
+        memset(r_b, 0x5A, sizeof(r_b));
+        epd_wf_phase_pp(s_lut, r_pp, RPS, r_a, ROS, bands[k]);
+        epd_wf_phase_pp_rows((const uint8_t *const *)s_rows, r_pp, RPS, r_b, ROS, bands[k]);
+        CHECK(memcmp(r_a, r_b, sizeof(r_a)) == 0);
+    }
+}
+
+static void test_wf_job_rows_match(void)
+{
+    rows_setup();
+    const epd_wf_phases_t *du = &EPD_WF_E0470.ranges[0].w[EPD_WF_DU];
+    const epd_rect_t band = {0, 0, RW, RH};
+    epd_wf_pair_plane(r_cur, r_next, RPS, r_pp, band);
+    epd_wf_job_t a, b;
+    epd_wf_job_begin(&a, du, EPD_WF_SKIP_SAME_KEEP_BLACK, s_lut, r_pp, RPS, band, epd_wf_phase_pp);
+    epd_wf_job_begin_rows(&b, du, EPD_WF_SKIP_SAME_KEEP_BLACK, s_rows, r_pp, RPS, band, epd_wf_phase_pp_rows);
+    for (int f = 0; f < du->phases; f++) {
+        memset(r_a, 0x5A, sizeof(r_a));
+        memset(r_b, 0x5A, sizeof(r_b));
+        const bool na = epd_wf_job_phase(&a, f, r_a, ROS);
+        const bool nb = epd_wf_job_phase(&b, f, r_b, ROS);
+        CHECK(na == nb);
+        CHECK(memcmp(r_a, r_b, sizeof(r_a)) == 0);
+    }
+    CHECK(a.idle_drive == b.idle_drive && a.black_hold == b.black_hold);
+}
+
 static uint8_t r_tp[RW * RH];
 static uint8_t s_tabs[4][256];
 
@@ -450,6 +515,8 @@ int main(void)
     test_wf_phase_same();
     test_wf_pair_plane_kernel_matches();
     test_wf_trans_plane_kernel_matches();
+    test_wf_pair_lut_rows_match();
+    test_wf_job_rows_match();
     test_wf_kind_for_modes();
     test_wf_rule_gray_differential();
     test_wf_du_commit_binarizes();

@@ -21,6 +21,8 @@ void epd_wf_mt_phase2(const uint8_t *lut_a, const uint8_t *lut_b, const uint8_t 
 
 void epd_wf_mt_phase_pp(const uint8_t *lut, const uint16_t *pp, size_t pp_stride, uint8_t *out, size_t out_stride,
                         epd_rect_t band);
+void epd_wf_mt_phase_pp_rows(const uint8_t *const *rows, const uint16_t *pp, size_t pp_stride, uint8_t *out,
+                             size_t out_stride, epd_rect_t band);
 void epd_wf_mt_phase2_pp(const uint8_t *lut_a, const uint8_t *lut_b, const uint16_t *pp, size_t pp_stride,
                          uint8_t *out_a, uint8_t *out_b, size_t out_stride, epd_rect_t band);
 void epd_wf_mt_phase_tp(const uint8_t t[4][256], const uint8_t *tp, size_t tp_stride, uint8_t *out,
