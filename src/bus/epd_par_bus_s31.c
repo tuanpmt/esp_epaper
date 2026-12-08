@@ -81,6 +81,7 @@ static struct {
     volatile uint32_t eofs, underrun_seen;
     // bounce mode (bb_on); else the DMA reads the phase buffer in PSRAM directly
     bool bb_on, bb_cache;
+    volatile bool bb_run;           // a frame is in flight: the EOF callback may refill (under bb_mux)
     gdma_link_list_handle_t bb_link;
     uint8_t *bb[BB_NUM];
     uintptr_t bb_desc[BB_NUM];
@@ -170,6 +171,13 @@ static IRAM_ATTR bool on_dma_eof(gdma_channel_handle_t ch, gdma_event_data_t *ev
         s.t_eof = esp_timer_get_time();     // the last data byte entered the LCD
         return false;
     }
+    portENTER_CRITICAL_ISR(&s.bb_mux);
+    if (!s.bb_run) {
+        // an EOF interrupt held off past scan_wait (a flash operation disables the non-IRAM interrupts and
+        // the cache): scan_wait already judged the frame, and the next scan_start owns the ring
+        portEXIT_CRITICAL_ISR(&s.bb_mux);
+        return false;
+    }
     int b = -1;
     for (int i = 0; i < BB_NUM; i++) {
         if ((uintptr_t)ev->tx_eof_desc_addr == s.bb_desc[i]) {
@@ -178,9 +186,9 @@ static IRAM_ATTR bool on_dma_eof(gdma_channel_handle_t ch, gdma_event_data_t *ev
     }
     if (b < 0) {
         s.bb_late++;    // not one of ours: the ring is out of step
+        portEXIT_CRITICAL_ISR(&s.bb_mux);
         return false;
     }
-    portENTER_CRITICAL_ISR(&s.bb_mux);
     const int64_t now = esp_timer_get_time();
     // gdma_default_tx_isr clears the interrupt before it reads the EOF descriptor address: an EOF of the
     // next buffer that lands in between is seen once there and once more on the re-raised interrupt, both
@@ -367,6 +375,7 @@ static esp_err_t scan_start(void *ctx, const uint8_t *buf)
         s.bb_late = 0;
         s.bb_t_eof = 0;
         bb_fill(0, false);      // the others right after the LCD start: the frame starts on time
+        s.bb_run = true;
         gdma_start(s.dma, gdma_link_get_head_addr(s.bb_link));
     } else {
         gdma_start(s.dma, gdma_link_get_head_addr(s.link[idx]));
@@ -414,6 +423,18 @@ static esp_err_t scan_wait(void *ctx, uint32_t timeout_us)
         oe(false);
     }
     frame_stop();
+    bool unfilled = false;
+    if (s.bb_on) {
+        // Not IRAM-safe by design: the EOF callback copies from PSRAM, which a flash write (NVS commit, OTA)
+        // makes unreachable along with the cache, so the interrupt waits until the write ends while the LCD
+        // runs on through stale bounce buffers. The timing check of bb_fill catches that only if the
+        // interrupt runs before this point; with it on the other core it may not have. A frame is good only
+        // if every chunk was copied, whenever the callback runs; from here on the callback leaves the ring.
+        portENTER_CRITICAL(&s.bb_mux);
+        s.bb_run = false;
+        unfilled = s.bb_next < s.bb_chunks;
+        portEXIT_CRITICAL(&s.bb_mux);
+    }
     if (err != ESP_OK && s.cfg.route_pins && s.routed) {
         route(false);   // a failed frame ends the refresh: pads back to their idle GPIO levels
         s.routed = false;
@@ -422,8 +443,11 @@ static esp_err_t scan_wait(void *ctx, uint32_t timeout_us)
         s.st.underruns++;
         oe(false);
         err = ESP_ERR_INVALID_STATE;
-    } else if (s.bb_on && s.bb_late) {
+    } else if (s.bb_on && (s.bb_late || unfilled)) {
         s.st.bb_late++;     // the LCD may have shown stale lines: as bad as an underrun
+        if (unfilled) {
+            s.st.bb_unfilled++;
+        }
         oe(false);
         err = ESP_ERR_INVALID_STATE;
     }
