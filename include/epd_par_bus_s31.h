@@ -44,6 +44,7 @@ typedef struct {
 typedef struct {
     uint32_t frames, underruns, timeouts, sync_errors;
     uint32_t bb_late;           // frames ended by a bounce refill that came too late (bounce mode)
+    uint32_t bb_dup_eofs;       // repeated DMA EOF events ignored (bounce mode; harmless, informational)
     uint32_t last_frame_us;     // LCD start to the VSYNC_END interrupt
     uint32_t last_eof_us;       // LCD start to the DMA EOF: the last data byte entered the LCD
     int32_t last_ckv_margin_us; // nominal CKV end (rows + 5 periods) minus the DMA EOF: > 0 = CKV still clocks

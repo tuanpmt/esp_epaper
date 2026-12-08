@@ -90,6 +90,8 @@ static struct {
     volatile uint16_t bb_next;      // next chunk to copy
     volatile uint8_t bb_due;        // bounce buffer whose EOF comes next
     volatile uint32_t bb_late;      // refills that may have come after the DMA read the buffer
+    volatile uint32_t bb_dup;       // repeated EOF events of a buffer already refilled (this frame)
+    volatile int64_t bb_t_eof;      // time of the last EOF that refilled
     portMUX_TYPE bb_mux;            // the refills of the frame start against the EOF callback
     epd_s31_bus_stats_t st;
 } s = {.mux = portMUX_INITIALIZER_UNLOCKED, .bb_mux = portMUX_INITIALIZER_UNLOCKED};
@@ -178,19 +180,35 @@ static IRAM_ATTR bool on_dma_eof(gdma_channel_handle_t ch, gdma_event_data_t *ev
         s.bb_late++;    // not one of ours: the ring is out of step
         return false;
     }
-    // Interrupts can merge: every buffer from bb_due to b is done, refill each in order
     portENTER_CRITICAL_ISR(&s.bb_mux);
-    for (int n = 0; n < BB_NUM; n++) {
+    const int64_t now = esp_timer_get_time();
+    // gdma_default_tx_isr clears the interrupt before it reads the EOF descriptor address: an EOF of the
+    // next buffer that lands in between is seen once there and once more on the re-raised interrupt, both
+    // times naming the same, already refilled buffer (the one just before bb_due). A real merge of BB_NUM
+    // EOFs would name the same buffer but needs the callback BB_NUM - 1 chunks late (~400 us); tell them
+    // apart by the time since the last refilling EOF.
+    const int prev = (s.bb_due + BB_NUM - 1) % BB_NUM;
+    const int64_t chunk_us = (int64_t)BB_LINES * s.t.line_ns / 1000;
+    int todo;
+    if (b == prev && now - s.bb_t_eof < chunk_us) {
+        s.bb_dup++;     // a repeat: nothing finished since the last call
+        portEXIT_CRITICAL_ISR(&s.bb_mux);
+        return false;
+    } else if (b == prev) {
+        todo = BB_NUM;  // a real merge of BB_NUM EOFs: the refills below come late (bb_fill counts them)
+    } else {
+        todo = (b - s.bb_due + BB_NUM) % BB_NUM + 1;
+    }
+    s.bb_t_eof = now;
+    // Interrupts can merge: every buffer from bb_due to b is done, refill each in order
+    for (int n = 0; n < todo; n++) {
         const int d = s.bb_due;
         if ((int)s.bb_next - BB_NUM == (int)s.bb_chunks - 1) {
             s.eofs++;   // buffer d held the last chunk
-            s.t_eof = esp_timer_get_time();
+            s.t_eof = now;
         }
         bb_fill(d, true);
         s.bb_due = (uint8_t)((d + 1) % BB_NUM);
-        if (d == b) {
-            break;
-        }
     }
     portEXIT_CRITICAL_ISR(&s.bb_mux);
     return false;
@@ -347,6 +365,7 @@ static esp_err_t scan_start(void *ctx, const uint8_t *buf)
         s.bb_next = 0;
         s.bb_due = 0;
         s.bb_late = 0;
+        s.bb_t_eof = 0;
         bb_fill(0, false);      // the others right after the LCD start: the frame starts on time
         gdma_start(s.dma, gdma_link_get_head_addr(s.bb_link));
     } else {
@@ -409,6 +428,8 @@ static esp_err_t scan_wait(void *ctx, uint32_t timeout_us)
         err = ESP_ERR_INVALID_STATE;
     }
     s.st.last_dma_eofs = s.eofs;
+    s.st.bb_dup_eofs += s.bb_dup;
+    s.bb_dup = 0;
     if (err == ESP_OK) {
         s.st.frames++;
         s.st.last_frame_us = (uint32_t)(s.t_vsync - s.t_lcd_start);
