@@ -13,6 +13,7 @@
 #include "esp_check.h"
 #include "esp_clk_tree.h"
 #include "esp_cpu.h"
+#include "esp_heap_caps.h"
 #include "esp_intr_alloc.h"
 #include "esp_log.h"
 #include "esp_rom_gpio.h"
@@ -26,6 +27,8 @@
 #include "esp_private/periph_ctrl.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "hal/cache_hal.h"
+#include "hal/cache_ll.h"
 #include "hal/gpio_ll.h"
 #include "hal/lcd_ll.h"
 #include "hal/lcd_periph.h"
@@ -42,6 +45,15 @@ static const char *TAG = "epd_s31_bus";
 #define CKV_TICK_HZ 10000000u   // stock :393-406: REF_F80M / 8
 #define CKV_EXTRA_LINES 5       // stock :1324: start_ckv_cycles(lines + 5)
 #define DMA_NODE_BYTES 4032     // < 4095, a multiple of the 64-byte cache line
+// Bounce buffers (stock lcd_driver.c feeds 8-line internal buffers from the DMA
+// EOF interrupt): BB_NUM buffers of BB_LINES lines in internal RAM, refilled
+// from the PSRAM phase buffer by the CPU in the EOF callback. The LCD DMA then
+// never reads PSRAM, so PSRAM traffic of other tasks (audio decoding, the
+// phase compute) cannot starve the LCD FIFO (#3070). 684 rows = 57 x 12 lines;
+// 12 x 304 bytes = 3648, one DMA node, a multiple of 64.
+#define BB_LINES 12
+#define BB_NUM 3
+#define BB_MARGIN_LINES 3       // a refill must end this many lines before the LCD needs the chunk
 #define DMA_BURST 64            // stock :601
 #define LCD_EVENTS (LCD_LL_EVENT_VSYNC_END | LCD_LL_EVENT_TRANS_DONE)   // stock :907, :1325
 
@@ -67,8 +79,20 @@ static struct {
     int64_t t_lcd_start, t_rmt_start;
     volatile int64_t t_vsync, t_eof;
     volatile uint32_t eofs, underrun_seen;
+    // bounce mode (bb_on); else the DMA reads the phase buffer in PSRAM directly
+    bool bb_on, bb_cache;
+    gdma_link_list_handle_t bb_link;
+    uint8_t *bb[BB_NUM];
+    uintptr_t bb_desc[BB_NUM];
+    size_t bb_bytes;
+    uint16_t bb_chunks;
+    const uint8_t *bb_src;          // phase buffer of the frame in flight
+    volatile uint16_t bb_next;      // next chunk to copy
+    volatile uint8_t bb_due;        // bounce buffer whose EOF comes next
+    volatile uint32_t bb_late;      // refills that may have come after the DMA read the buffer
+    portMUX_TYPE bb_mux;            // the refills of the frame start against the EOF callback
     epd_s31_bus_stats_t st;
-} s = {.mux = portMUX_INITIALIZER_UNLOCKED};
+} s = {.mux = portMUX_INITIALIZER_UNLOCKED, .bb_mux = portMUX_INITIALIZER_UNLOCKED};
 
 // ---- interrupts ----
 
@@ -107,13 +131,68 @@ static IRAM_ATTR void lcd_isr(void *arg)
     }
 }
 
+// Copy chunk bb_next of the phase buffer into bounce buffer b. check: from the
+// EOF callback, while the LCD runs: a refill that ends less than
+// BB_MARGIN_LINES before the LCD reaches the chunk counts as late (the DMA,
+// which runs ahead of the LCD by its FIFO, may have read stale bytes)
+static IRAM_ATTR void bb_fill(int b, bool check)
+{
+    const uint16_t c = s.bb_next++;
+    if (c >= s.bb_chunks) {
+        return;     // past the frame: the LCD stops before it would use these bytes
+    }
+    memcpy(s.bb[b], s.bb_src + (size_t)c * s.bb_bytes, s.bb_bytes);
+    if (s.bb_cache) {
+        esp_cache_msync(s.bb[b], s.bb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    }
+    if (c + 1u < s.bb_chunks) {
+        // the next refill reads the next chunk: the cache fetches it meanwhile (as esp_lcd's RGB driver)
+        const uintptr_t next = (uintptr_t)(s.bb_src + (size_t)(c + 1u) * s.bb_bytes);
+        cache_hal_preload(CACHE_LL_LEVEL_EXT_MEM, CACHE_TYPE_DATA, (uint32_t)next, (uint32_t)s.bb_bytes,
+                          CACHE_PRELOAD_ORDER_ASCENDING);
+    }
+    if (check) {
+        const int64_t lines = (esp_timer_get_time() - s.t_lcd_start) * 1000 / (int64_t)s.t.line_ns;
+        if ((int64_t)c * BB_LINES < lines + BB_MARGIN_LINES) {
+            s.bb_late++;
+        }
+    }
+}
+
 static IRAM_ATTR bool on_dma_eof(gdma_channel_handle_t ch, gdma_event_data_t *ev, void *user)
 {
     (void)ch;
-    (void)ev;
     (void)user;
-    s.eofs++;
-    s.t_eof = esp_timer_get_time();     // the last data byte entered the LCD
+    if (!s.bb_on) {
+        s.eofs++;
+        s.t_eof = esp_timer_get_time();     // the last data byte entered the LCD
+        return false;
+    }
+    int b = -1;
+    for (int i = 0; i < BB_NUM; i++) {
+        if ((uintptr_t)ev->tx_eof_desc_addr == s.bb_desc[i]) {
+            b = i;
+        }
+    }
+    if (b < 0) {
+        s.bb_late++;    // not one of ours: the ring is out of step
+        return false;
+    }
+    // Interrupts can merge: every buffer from bb_due to b is done, refill each in order
+    portENTER_CRITICAL_ISR(&s.bb_mux);
+    for (int n = 0; n < BB_NUM; n++) {
+        const int d = s.bb_due;
+        if ((int)s.bb_next - BB_NUM == (int)s.bb_chunks - 1) {
+            s.eofs++;   // buffer d held the last chunk
+            s.t_eof = esp_timer_get_time();
+        }
+        bb_fill(d, true);
+        s.bb_due = (uint8_t)((d + 1) % BB_NUM);
+        if (d == b) {
+            break;
+        }
+    }
+    portEXIT_CRITICAL_ISR(&s.bb_mux);
     return false;
 }
 
@@ -263,11 +342,29 @@ static esp_err_t scan_start(void *ctx, const uint8_t *buf)
     s.eofs = 0;
     s.underrun_seen = 0;
     xSemaphoreTake(s.done, 0);
-    gdma_start(s.dma, gdma_link_get_head_addr(s.link[idx]));
+    if (s.bb_on) {
+        s.bb_src = buf;
+        s.bb_next = 0;
+        s.bb_due = 0;
+        s.bb_late = 0;
+        bb_fill(0, false);      // the others right after the LCD start: the frame starts on time
+        gdma_start(s.dma, gdma_link_get_head_addr(s.bb_link));
+    } else {
+        gdma_start(s.dma, gdma_link_get_head_addr(s.link[idx]));
+    }
     portENTER_CRITICAL(&s.mux);
     s.t_rmt_start = esp_timer_get_time();
     frame_start_locked();
     s.t_lcd_start = esp_timer_get_time();
+    if (s.bb_on) {
+        // The LCD reads bounce buffer 0 for BB_LINES lines (~200 us): the others are filled now, still in
+        // the critical section (no task or interrupt in between); the EOF callback refills in order after
+        portENTER_CRITICAL(&s.bb_mux);
+        for (int i = 1; i < BB_NUM; i++) {
+            bb_fill(i, true);
+        }
+        portEXIT_CRITICAL(&s.bb_mux);
+    }
     portEXIT_CRITICAL(&s.mux);
     s.st.last_start_us = (uint32_t)(s.t_lcd_start - t_entry);
     return ESP_OK;
@@ -304,6 +401,10 @@ static esp_err_t scan_wait(void *ctx, uint32_t timeout_us)
     }
     if (s.underrun_seen) {
         s.st.underruns++;
+        oe(false);
+        err = ESP_ERR_INVALID_STATE;
+    } else if (s.bb_on && s.bb_late) {
+        s.st.bb_late++;     // the LCD may have shown stale lines: as bad as an underrun
         oe(false);
         err = ESP_ERR_INVALID_STATE;
     }
@@ -403,6 +504,53 @@ static esp_err_t lcd_setup(const epd_par_panel_t *p)
     return ESP_OK;
 }
 
+// Bounce buffers and their ring (one node each, EOF on every node; the last
+// node links back to the first). false: no internal RAM or a panel whose
+// rows do not split into whole chunks: the DMA reads PSRAM directly.
+static bool bb_setup(void)
+{
+    s.bb_bytes = (size_t)s.t.line_bytes * BB_LINES;
+    if (s.rows % BB_LINES || s.bb_bytes % 64 || s.bb_bytes > DMA_NODE_BYTES) {
+        return false;
+    }
+    s.bb_chunks = (uint16_t)(s.rows / BB_LINES);
+    for (int i = 0; i < BB_NUM; i++) {
+        s.bb[i] = heap_caps_aligned_calloc(64, 1, s.bb_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        if (!s.bb[i]) {
+            return false;
+        }
+    }
+    s.bb_cache = esp_cache_get_line_size_by_addr(s.bb[0]) > 0;
+    const gdma_link_list_config_t lc = {.num_items = BB_NUM, .item_alignment = 8};
+    if (gdma_new_link_list(&lc, &s.bb_link) != ESP_OK) {
+        return false;
+    }
+    gdma_buffer_mount_config_t mc[BB_NUM];
+    for (int i = 0; i < BB_NUM; i++) {
+        mc[i] = (gdma_buffer_mount_config_t){.buffer = s.bb[i], .buffer_alignment = 64, .length = s.bb_bytes,
+                                             .flags = {.mark_eof = 1}};
+    }
+    if (gdma_link_mount_buffers(s.bb_link, 0, mc, BB_NUM, NULL) != ESP_OK) {
+        return false;
+    }
+    for (int i = 0; i < BB_NUM; i++) {
+        s.bb_desc[i] = gdma_link_get_item_addr(s.bb_link, i);
+    }
+    return true;
+}
+
+static void bb_free(void)
+{
+    if (s.bb_link) {
+        gdma_del_link_list(s.bb_link);
+        s.bb_link = NULL;
+    }
+    for (int i = 0; i < BB_NUM; i++) {
+        heap_caps_free(s.bb[i]);
+        s.bb[i] = NULL;
+    }
+}
+
 static esp_err_t dma_setup(void)
 {
     const gdma_channel_alloc_config_t cc = {.intr_priority = 3};    // stock :586
@@ -410,14 +558,17 @@ static esp_err_t dma_setup(void)
     gdma_connect(s.dma, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_LCD, 0));
     const gdma_strategy_config_t strat = {.eof_till_data_popped = false};
     gdma_apply_strategy(s.dma, &strat);
-    // Not stock: stock feeds 8-line bounce buffers in internal RAM from the DMA
-    // EOF interrupt; we hand the LCD the whole phase buffer (PSRAM). The pins
-    // see the same bytes; an underrun ends the frame with an error.
-    const gdma_transfer_config_t tc = {.max_data_burst_size = DMA_BURST, .access_ext_mem = true};
+    s.bb_on = bb_setup();
+    if (!s.bb_on) {
+        bb_free();
+    }
+    // Fallback (not stock): the LCD gets the whole phase buffer from PSRAM.
+    // The pins see the same bytes; an underrun ends the frame with an error.
+    const gdma_transfer_config_t tc = {.max_data_burst_size = DMA_BURST, .access_ext_mem = !s.bb_on};
     ESP_RETURN_ON_ERROR(gdma_config_transfer(s.dma, &tc), TAG, "dma transfer");
     gdma_channel_alignment_info_t al;
     gdma_get_channel_alignment_constraints(s.dma, &al);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 2 && !s.bb_on; i++) {
         const gdma_link_list_config_t lc = {.num_items = s.bytes / DMA_NODE_BYTES + 2, .item_alignment = 8};
         ESP_RETURN_ON_ERROR(gdma_new_link_list(&lc, &s.link[i]), TAG, "dma link");
         const gdma_buffer_mount_config_t mc = {
@@ -458,8 +609,9 @@ esp_err_t epd_s31_bus_new(const epd_s31_bus_cfg_t *cfg, const epd_par_panel_t *p
     ESP_RETURN_ON_ERROR(ckv_setup(), TAG, "ckv");
     s.ready = true;
     *out = (epd_par_bus_t){.ctx = NULL, .scan_start = scan_start, .scan_wait = scan_wait, .park = park};
-    ESP_LOGI(TAG, "ready: %s, %u rows x %u bytes, line %u+%u+%u+%u clk, ckv %u/%u ticks, start %u+%u us",
-             cfg->route_pins ? "pins" : "internal", (unsigned)panel->rows, (unsigned)t->line_bytes,
+    ESP_LOGI(TAG, "ready: %s, %s %ux%u lines, %u rows x %u bytes, line %u+%u+%u+%u clk, ckv %u/%u ticks, start %u+%u us",
+             cfg->route_pins ? "pins" : "internal", s.bb_on ? "bounce" : "psram dma, no bounce",
+             (unsigned)(s.bb_on ? BB_NUM : 0), (unsigned)BB_LINES, (unsigned)panel->rows, (unsigned)t->line_bytes,
              (unsigned)panel->le_high_clk, (unsigned)panel->front_porch_clk, (unsigned)t->line_bytes,
              (unsigned)t->h_front, (unsigned)t->ckv_high_ticks, (unsigned)t->ckv_low_ticks,
              (unsigned)s.ckv_period_us, (unsigned)s.ckv_high_us);
@@ -482,6 +634,9 @@ void epd_s31_bus_stats(epd_s31_bus_stats_t *st)
 
 esp_err_t epd_s31_bus_flush(const uint8_t *buf, uint16_t y0, uint16_t rows)
 {
+    if (s.bb_on) {
+        return ESP_OK;  // the CPU copies through the cache (one data cache for both cores) into the bounce buffers
+    }
     uint8_t *p = (uint8_t *)buf + (size_t)y0 * s.t.line_bytes;
     if (esp_cache_get_line_size_by_addr(p) == 0) {
         return ESP_OK;  // not behind a cache

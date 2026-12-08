@@ -4,7 +4,9 @@
 //
 // LCD_CAM in RGB mode through the IDF low-level layer: XCL = PCLK,
 // XLE = HSYNC, XSTL = DE, D0..D7 on the LCD_DATA IOMUX pads, one frame per
-// phase buffer from PSRAM by AXI-GDMA. CKV from RMT channel 1; SPV a GPIO.
+// phase buffer (PSRAM) by AXI-GDMA through internal-RAM bounce buffers that
+// the DMA EOF interrupt refills, as stock does (the whole buffer from PSRAM
+// directly when they cannot be allocated). CKV from RMT channel 1; SPV a GPIO.
 //
 // Mirrors the vendor firmware (display/output_lcd/lcd_driver.c, behaviour
 // only): HSYNC position 1, no HSYNC in the porch, vertical (1, 0, rows, 1),
@@ -41,6 +43,7 @@ typedef struct {
 
 typedef struct {
     uint32_t frames, underruns, timeouts, sync_errors;
+    uint32_t bb_late;           // frames ended by a bounce refill that came too late (bounce mode)
     uint32_t last_frame_us;     // LCD start to the VSYNC_END interrupt
     uint32_t last_eof_us;       // LCD start to the DMA EOF: the last data byte entered the LCD
     int32_t last_ckv_margin_us; // nominal CKV end (rows + 5 periods) minus the DMA EOF: > 0 = CKV still clocks

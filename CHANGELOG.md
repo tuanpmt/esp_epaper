@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `epd_par_bus_s31`: the LCD DMA reads a ring of 3 internal-RAM bounce buffers of 12 lines (3 x 3648 B) that the GDMA EOF callback refills from the PSRAM phase buffer, as the vendor firmware does, instead of the whole phase buffer from PSRAM. PSRAM traffic of other tasks no longer starves the LCD FIFO (recab #3070: 3-12 % of the refreshes ended with an underrun in phase 0 while music played, 0 % now). A late refill ends the frame like an underrun (`epd_s31_bus_stats_t.bb_late`); without the internal RAM the bus falls back to the PSRAM DMA.
 - `epd_bus`: `now_ms` is a required hook (monotonic ms). `epd_ssd1677` takes its BUSY wait limits (poll limit and the wait for BUSY to rise after 0x20) from it instead of counting `delay_ms(1)` calls, which sleep a whole RTOS tick (#539).
 - New example `examples/esp32s3_ssd1677_lvgl`: the minimal v3 pipeline (SSD1677 + `epd_lvgl` L8 + `epd_quant` dithering, synchronous refresh) on the Metalio E-Ink 4. The v2 examples still use the removed glue.
 - `epd_ssd1677`: `epd_ssd1677_partial_timing()` / `epd_ssd1677_set_partial_timing()` patch only the TP/RP and frame rate bytes of the stock partial LUT for on-device tuning; timing may only get shorter than stock, VS rows and voltages never change.
