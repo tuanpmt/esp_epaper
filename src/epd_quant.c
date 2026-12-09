@@ -552,22 +552,66 @@ static bool quant_rot_words(const epd_quant_t *q, const uint8_t *l8, size_t l8_s
     return true;
 }
 
-void epd_quant_rect(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride,
-                    epd_rect_t logical, uint8_t *plane0, uint8_t *plane1,
-                    size_t pan_stride)
+static void quant_rect(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride, epd_rect_t logical,
+                       uint8_t *plane0, uint8_t *plane1, size_t pan_stride, uint8_t *blk)
 {
     epd_rect_t p = epd_quant_map_rect(q, logical);
     if (p.w <= 0 || p.h <= 0) return;
     if (q->mode == EPD_Q_GRAY2 && plane1 == NULL) return;
-    // One block buffer: a second caller at the same time (another task)
-    // takes the row walk rather than waiting
-    if ((q->rot == EPD_ROT_90 || q->rot == EPD_ROT_270) && !atomic_flag_test_and_set(&s_block_busy)) {
-        if (!quant_rot_words(q, l8, l8_stride, p, plane0, pan_stride, s_block)) {
-            quant_block(q, l8, l8_stride, p, plane0, plane1, pan_stride, s_block);
+    if (blk) {
+        if (!quant_rot_words(q, l8, l8_stride, p, plane0, pan_stride, blk)) {
+            quant_block(q, l8, l8_stride, p, plane0, plane1, pan_stride, blk);
         }
-        atomic_flag_clear(&s_block_busy);
         return;
     }
     quant_walk(q, l8, l8_stride, p, plane0, plane1, pan_stride);
 }
 
+void epd_quant_rect(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride,
+                    epd_rect_t logical, uint8_t *plane0, uint8_t *plane1,
+                    size_t pan_stride)
+{
+    // One block buffer: a second caller at the same time (another task)
+    // takes the row walk rather than waiting
+    if ((q->rot == EPD_ROT_90 || q->rot == EPD_ROT_270) && !atomic_flag_test_and_set(&s_block_busy)) {
+        quant_rect(q, l8, l8_stride, logical, plane0, plane1, pan_stride, s_block);
+        atomic_flag_clear(&s_block_busy);
+        return;
+    }
+    quant_rect(q, l8, l8_stride, logical, plane0, plane1, pan_stride, NULL);
+}
+
+_Static_assert(EPD_QUANT_BLOCK_BYTES == QB_ROWS * QB_COLS, "epd_quant.h block size");
+
+void epd_quant_rect_buf(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride, epd_rect_t logical,
+                        uint8_t *plane0, uint8_t *plane1, size_t pan_stride, uint8_t *blk)
+{
+    const bool rot = q->rot == EPD_ROT_90 || q->rot == EPD_ROT_270;
+    quant_rect(q, l8, l8_stride, logical, plane0, plane1, pan_stride, rot ? blk : NULL);
+}
+
+void epd_quant_split(const epd_quant_t *q, epd_rect_t logical, epd_rect_t part[2])
+{
+    part[0] = logical;
+    part[1] = (epd_rect_t){0, 0, 0, 0};
+    int x0, y0, x1, y1;
+    if (!clip(q, logical, &x0, &y0, &x1, &y1)) {
+        return;
+    }
+    part[0] = (epd_rect_t){(int16_t)x0, (int16_t)y0, (int16_t)(x1 - x0), (int16_t)(y1 - y0)};
+    // The logical axis along panel rows: 90 / 270 a panel row is a logical
+    // column. A cut there never splits a plane byte, which lies along a panel row.
+    if (q->rot == EPD_ROT_90 || q->rot == EPD_ROT_270) {
+        const int cut = (x0 + (x1 - x0) / 2) & ~3;    // whole words of the word path on both sides
+        if (cut > x0 && cut < x1) {
+            part[0].w = (int16_t)(cut - x0);
+            part[1] = (epd_rect_t){(int16_t)cut, (int16_t)y0, (int16_t)(x1 - cut), (int16_t)(y1 - y0)};
+        }
+    } else {
+        const int cut = (y0 + (y1 - y0) / 2) & ~3;    // whole Bayer periods
+        if (cut > y0 && cut < y1) {
+            part[0].h = (int16_t)(cut - y0);
+            part[1] = (epd_rect_t){(int16_t)x0, (int16_t)cut, (int16_t)(x1 - x0), (int16_t)(y1 - cut)};
+        }
+    }
+}

@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "epd_wf.h"
+#include "epd_quant.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,16 @@ void epd_wf_mt_pair_plane_bin(const uint8_t *cur, const uint8_t *next, size_t pl
                               epd_rect_t band);
 void epd_wf_mt_trans_plane(const uint8_t *cur, const uint8_t *next, size_t plane_stride, uint8_t *tp,
                            epd_rect_t band);
+// epd_wf_pair_plane_scan, and epd_wf_same_hist (the halves' counts summed)
+void epd_wf_mt_pair_plane_scan(const uint8_t *cur, const uint8_t *next, size_t plane_stride, uint16_t *pp,
+                               epd_rect_t band, bool bin, epd_wf_span_t *span,
+                               uint16_t (*rowhist)[EPD_WF_LEVELS]);
+void epd_wf_mt_same_hist(const uint16_t *pp, size_t pp_stride, epd_rect_t band, uint32_t hist[EPD_WF_LEVELS]);
+// epd_quant_rect of plane0 formats (no GRAY2) in the two epd_quant_split
+// parts. Never waits: while another caller (a run) holds the workers, this
+// core quantizes both parts. Not reentrant with itself (one LVGL task).
+void epd_wf_mt_quant_rect(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride, epd_rect_t logical,
+                          uint8_t *plane0, size_t pan_stride);
 // Both workers' priority (e.g. raised for the duration of a refresh)
 void epd_wf_mt_set_priority(int priority);
 // Since the last call: slowest caller half, and longest wait for the other

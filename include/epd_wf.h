@@ -128,6 +128,26 @@ void epd_wf_same_hist(const uint16_t *pp, size_t pp_stride, epd_rect_t band, uin
 // Smallest rectangle inside band holding every changed pixel (w = 0: none)
 epd_rect_t epd_wf_changed_box(const uint16_t *pp, size_t pp_stride, epd_rect_t band);
 
+// The pair plane of a band plus, per band row y, what the two functions above
+// need from it, taken while the row is still in the cache (one pass over the
+// planes instead of three). span[y]: the changed pixels of the row lie in
+// [l, r] (l > r: none). rowhist[y]: epd_wf_same_hist of the row. Both are
+// indexed by the absolute row y; band.x and band.w even.
+typedef struct {
+    int16_t l, r;
+} epd_wf_span_t;
+void epd_wf_pair_plane_scan(const uint8_t *cur, const uint8_t *next, size_t plane_stride, uint16_t *pp,
+                            epd_rect_t band, bool bin, epd_wf_span_t *span, uint16_t (*rowhist)[EPD_WF_LEVELS]);
+// epd_wf_changed_box(pp, band) of the scanned band, from its spans
+epd_rect_t epd_wf_scan_box(const epd_wf_span_t *span, epd_rect_t band);
+typedef void (*epd_wf_hist_fn_t)(const uint16_t *pp, size_t pp_stride, epd_rect_t band,
+                                 uint32_t hist[EPD_WF_LEVELS]);
+// epd_wf_same_hist(pp, a): from the row histograms of the scanned band when a
+// lies inside it, less the columns of band left out of a (counted with
+// strip_hist, e.g. epd_wf_same_hist, when narrower than a; else a itself is).
+void epd_wf_scan_hist(const uint16_t (*rowhist)[EPD_WF_LEVELS], epd_rect_t band, epd_rect_t a, const uint16_t *pp,
+                      size_t pp_stride, uint32_t hist[EPD_WF_LEVELS], epd_wf_hist_fn_t strip_hist);
+
 typedef void (*epd_wf_pp_kernel_t)(const uint8_t *lut, const uint16_t *pp, size_t pp_stride, uint8_t *out,
                                    size_t out_stride, epd_rect_t band);
 
@@ -151,6 +171,10 @@ typedef struct {
 
 void epd_wf_job_begin(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t rule, uint8_t *lut,
                       const uint16_t *pp, size_t pp_stride, epd_rect_t band, epd_wf_pp_kernel_t kernel);
+// As epd_wf_job_begin with the band's epd_wf_same_hist already counted
+void epd_wf_job_begin_hist(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t rule, uint8_t *lut,
+                           const uint16_t *pp, size_t pp_stride, epd_rect_t band, epd_wf_pp_kernel_t kernel,
+                           const uint32_t hist[EPD_WF_LEVELS]);
 // Phase bus bytes into out. false: same bytes as the previous phase (out
 // untouched; scan the previous buffer again). Counts the phase either way.
 bool epd_wf_job_phase(epd_wf_job_t *j, int phase, uint8_t *out, size_t out_stride);

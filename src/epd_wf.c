@@ -648,8 +648,113 @@ epd_rect_t epd_wf_changed_box(const uint16_t *pp, size_t pp_stride, epd_rect_t b
     return (epd_rect_t){(int16_t)x0, (int16_t)y0, (int16_t)(x1 - x0 + 1), (int16_t)(y1 - y0 + 1)};
 }
 
-void epd_wf_job_begin(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t rule, uint8_t *lut,
-                      const uint16_t *pp, size_t pp_stride, epd_rect_t band, epd_wf_pp_kernel_t kernel)
+// The row was just written by the pair-plane kernel: read back from the
+// cache, not from PSRAM. Same tests as epd_wf_same_hist and epd_wf_changed_box.
+void epd_wf_pair_plane_scan(const uint8_t *cur, const uint8_t *next, size_t plane_stride, uint16_t *pp,
+                            epd_rect_t band, bool bin, epd_wf_span_t *span, uint16_t (*rowhist)[EPD_WF_LEVELS])
+{
+    if (band.w <= 0 || band.h <= 0) {
+        return;
+    }
+    const int n = band.w / 2;
+    for (int y = band.y; y < band.y + band.h; y++) {
+        const epd_rect_t row = {band.x, (int16_t)y, band.w, 1};
+        if (bin) {
+            epd_wf_pair_plane_bin(cur, next, plane_stride, pp, row);
+        } else {
+            epd_wf_pair_plane(cur, next, plane_stride, pp, row);
+        }
+        const uint16_t *p = pp + (size_t)y * plane_stride + (size_t)band.x / 2;
+        uint16_t h[EPD_WF_LEVELS] = {0};
+        int first = -1, last = -1;
+        for (int i = 0; i < n; i++) {
+            const uint32_t v = p[i];
+            const uint32_t d = (v >> 8) ^ (v & 0xFF);
+            if (d == 0) {           // both pixels keep their level: the common case
+                h[v >> 12]++;
+                h[(v >> 8) & 15]++;
+                continue;
+            }
+            first = first < 0 ? i : first;
+            last = i;
+            if (!(d & 0xF0)) {
+                h[v >> 12]++;
+            }
+            if (!(d & 0x0F)) {
+                h[(v >> 8) & 15]++;
+            }
+        }
+        memcpy(rowhist[y], h, sizeof(h));
+        if (first < 0) {
+            span[y] = (epd_wf_span_t){0, -1};
+            continue;
+        }
+        const uint32_t df = (uint32_t)(p[first] >> 8) ^ (p[first] & 0xFFu);
+        const uint32_t dl = (uint32_t)(p[last] >> 8) ^ (p[last] & 0xFFu);
+        span[y] = (epd_wf_span_t){(int16_t)(band.x + 2 * first + (df & 0xF0 ? 0 : 1)),
+                                  (int16_t)(band.x + 2 * last + (dl & 0x0F ? 1 : 0))};
+    }
+}
+
+epd_rect_t epd_wf_scan_box(const epd_wf_span_t *span, epd_rect_t band)
+{
+    int x0 = INT32_MAX, y0 = -1, x1 = -1, y1 = -1;
+    const int n = band.w > 0 ? band.w / 2 : 0;
+    for (int y = band.y; y < band.y + band.h && n > 0; y++) {
+        const epd_wf_span_t s = span[y];
+        if (s.l > s.r) {
+            continue;   // row unchanged
+        }
+        x0 = s.l < x0 ? s.l : x0;
+        x1 = s.r > x1 ? s.r : x1;
+        y0 = y0 < 0 ? y : y0;
+        y1 = y;
+    }
+    if (x1 < 0) {
+        return (epd_rect_t){band.x, band.y, 0, 0};
+    }
+    return (epd_rect_t){(int16_t)x0, (int16_t)y0, (int16_t)(x1 - x0 + 1), (int16_t)(y1 - y0 + 1)};
+}
+
+void epd_wf_scan_hist(const uint16_t (*rowhist)[EPD_WF_LEVELS], epd_rect_t band, epd_rect_t a, const uint16_t *pp,
+                      size_t pp_stride, uint32_t hist[EPD_WF_LEVELS], epd_wf_hist_fn_t strip_hist)
+{
+    if (a.w <= 0 || a.h <= 0) {
+        memset(hist, 0, sizeof(uint32_t) * EPD_WF_LEVELS);
+        return;
+    }
+    // Whole pair-plane elements only: the row histograms count band.w / 2 of them
+    const bool inside = band.w > 0 && band.h > 0 && !(band.w & 1) && !(a.w & 1) && !((a.x - band.x) & 1) &&
+                        a.x >= band.x && a.x + a.w <= band.x + band.w && a.y >= band.y &&
+                        a.y + a.h <= band.y + band.h;
+    const int out_w = band.w - a.w;     // columns of the band left out of a
+    if (!inside || out_w > a.w) {
+        strip_hist(pp, pp_stride, a, hist);
+        return;
+    }
+    memset(hist, 0, sizeof(uint32_t) * EPD_WF_LEVELS);
+    for (int y = a.y; y < a.y + a.h; y++) {
+        for (int g = 0; g < EPD_WF_LEVELS; g++) {
+            hist[g] += rowhist[y][g];
+        }
+    }
+    const epd_rect_t strip[2] = {
+        {band.x, a.y, (int16_t)(a.x - band.x), a.h},
+        {(int16_t)(a.x + a.w), a.y, (int16_t)(band.x + band.w - (a.x + a.w)), a.h},
+    };
+    for (int s = 0; s < 2; s++) {
+        if (strip[s].w > 0) {
+            uint32_t o[EPD_WF_LEVELS];
+            strip_hist(pp, pp_stride, strip[s], o);
+            for (int g = 0; g < EPD_WF_LEVELS; g++) {
+                hist[g] -= o[g];
+            }
+        }
+    }
+}
+
+static void job_init(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t rule, uint8_t *lut,
+                     const uint16_t *pp, size_t pp_stride, epd_rect_t band, epd_wf_pp_kernel_t kernel)
 {
     memset(j, 0, sizeof(*j));
     j->w = w;
@@ -660,7 +765,21 @@ void epd_wf_job_begin(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t r
     j->band = band;
     j->kernel = kernel;
     j->lut_phase = -1;
+}
+
+void epd_wf_job_begin(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t rule, uint8_t *lut,
+                      const uint16_t *pp, size_t pp_stride, epd_rect_t band, epd_wf_pp_kernel_t kernel)
+{
+    job_init(j, w, rule, lut, pp, pp_stride, band, kernel);
     epd_wf_same_hist(pp, pp_stride, band, j->hist);
+}
+
+void epd_wf_job_begin_hist(epd_wf_job_t *j, const epd_wf_phases_t *w, epd_wf_rule_t rule, uint8_t *lut,
+                           const uint16_t *pp, size_t pp_stride, epd_rect_t band, epd_wf_pp_kernel_t kernel,
+                           const uint32_t hist[EPD_WF_LEVELS])
+{
+    job_init(j, w, rule, lut, pp, pp_stride, band, kernel);
+    memcpy(j->hist, hist, sizeof(j->hist));
 }
 
 bool epd_wf_job_phase(epd_wf_job_t *j, int phase, uint8_t *out, size_t out_stride)

@@ -44,8 +44,9 @@ static void quantize_area(glue_t *g, const lv_area_t *area)
     const epd_rect_t lr = {(int16_t)area->x1, (int16_t)area->y1, (int16_t)lv_area_get_width(area),
                            (int16_t)lv_area_get_height(area)};
     const int64_t t0 = esp_timer_get_time();
-    epd_quant_rect(g->cfg.quant, g->l8, g->l8_stride, lr, g->cfg.panel_plane0, g->cfg.panel_plane1,
-                   g->cfg.pan_stride);
+    (g->cfg.quant_rect ? g->cfg.quant_rect : epd_quant_rect)(g->cfg.quant, g->l8, g->l8_stride, lr,
+                                                              g->cfg.panel_plane0, g->cfg.panel_plane1,
+                                                              g->cfg.pan_stride);
     g->quant_acc_us += (uint32_t)(esp_timer_get_time() - t0);
     g->area_acc_px += (uint32_t)lr.w * (uint32_t)lr.h;
     add_rect(g, epd_quant_map_rect(g->cfg.quant, lr));

@@ -49,6 +49,19 @@ void epd_quant_rect(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride,
                     epd_rect_t logical, uint8_t *plane0, uint8_t *plane1,
                     size_t pan_stride);
 
+// Block buffer of the 90 / 270 paths (internal RAM on the device)
+#define EPD_QUANT_BLOCK_BYTES 2048
+// As epd_quant_rect with the caller's block buffer (EPD_QUANT_BLOCK_BYTES,
+// 4-byte aligned): another task can quantize at the same time with its own.
+void epd_quant_rect_buf(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride, epd_rect_t logical,
+                        uint8_t *plane0, uint8_t *plane1, size_t pan_stride, uint8_t *blk);
+// Two parts of a logical rect (clipped) that write disjoint panel rows, so
+// disjoint plane bytes: quantized one after the other or at the same time
+// they give the bytes of the whole rect (every mode's output, dithering
+// included, depends on the pixel's position only). part[1] w = h = 0: the
+// rect is too small to split.
+void epd_quant_split(const epd_quant_t *q, epd_rect_t logical, epd_rect_t part[2]);
+
 #ifdef __cplusplus
 }
 #endif

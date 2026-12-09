@@ -28,6 +28,10 @@ typedef struct {
     size_t pan_stride;                      // bytes per panel row
     uint8_t align;                          // panel byte-axis alignment (8 for 1 bpp)
     uint8_t pad_x, pad_y;                   // invalidation padding for glyph edges (stock: 24, 12)
+    // Quantizes one rendered area; NULL: epd_quant_rect. Same output, e.g.
+    // on two cores (epd_wf_mt_quant_rect)
+    void (*quant_rect)(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride, epd_rect_t logical,
+                       uint8_t *plane0, uint8_t *plane1, size_t pan_stride);
 } epd_lvgl_cfg_t;
 
 #define EPD_LVGL_MAX_RECTS 8
