@@ -336,8 +336,8 @@ static void block_row(const epd_quant_t *q, const uint8_t *s, int x0, int x1, in
     }
 }
 
-// Plane byte of panel pixel px (the trace hook only)
-static inline int byte_of(const epd_quant_t *q, int px)
+// Plane byte of panel pixel px (the trace hook only; unused when the hook is compiled out)
+__attribute__((unused)) static inline int byte_of(const epd_quant_t *q, int px)
 {
     return q->mode == EPD_Q_GRAY4 ? px >> 1 : px >> 3;
 }
