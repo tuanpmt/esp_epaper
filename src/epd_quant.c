@@ -15,6 +15,12 @@
 #include <stdatomic.h>
 #include <string.h>
 
+// Host cache model hook (test_host/bench_quant.c): every L8 read and plane
+// write of the 90 / 270 paths, as (address, bytes, write). Nothing on the device.
+#ifndef EPD_QUANT_TRACE
+#define EPD_QUANT_TRACE(p, n, wr) ((void)0)
+#endif
+
 // Bayer 4x4 thresholds b*16 + 8: a value v turns white where v > threshold.
 // Mid gray 128 lights exactly half the cells; 0 and 255 never dither
 // (0 > 8 and 255 > 248 are fixed), so hinted 1 bpp text stays crisp.
@@ -330,6 +336,12 @@ static void block_row(const epd_quant_t *q, const uint8_t *s, int x0, int x1, in
     }
 }
 
+// Plane byte of panel pixel px (the trace hook only)
+static inline int byte_of(const epd_quant_t *q, int px)
+{
+    return q->mode == EPD_Q_GRAY4 ? px >> 1 : px >> 3;
+}
+
 static void quant_block(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride, epd_rect_t p,
                         uint8_t *plane0, uint8_t *plane1, size_t pan_stride, uint8_t *blk)
 {
@@ -350,6 +362,7 @@ static void quant_block(const epd_quant_t *q, const uint8_t *l8, size_t l8_strid
             const uint8_t *src = l8 + (ptrdiff_t)(ly0 + dly * (cx - x0)) * (ptrdiff_t)l8_stride + lmin;
             const ptrdiff_t src_step = (ptrdiff_t)dly * (ptrdiff_t)l8_stride;
             for (int k = 0; k < cx1 - cx; k++, src += src_step) {
+                EPD_QUANT_TRACE(src, n, 0);
                 memcpy(blk + k * QB_ROWS, src, (size_t)n);
             }
             for (int r = 0; r < n; r++) {
@@ -357,6 +370,9 @@ static void quant_block(const epd_quant_t *q, const uint8_t *l8, size_t l8_strid
                 const size_t off = (size_t)py * pan_stride;
                 block_row(q, blk + (dlx > 0 ? r : n - 1 - r), cx, cx1, py, plane0 + off,
                           plane1 ? plane1 + off : NULL);
+                EPD_QUANT_TRACE(plane0 + off + byte_of(q, cx), byte_of(q, cx1 - 1) - byte_of(q, cx) + 1, 1);
+                EPD_QUANT_TRACE(plane1 ? plane1 + off + byte_of(q, cx) : NULL,
+                                byte_of(q, cx1 - 1) - byte_of(q, cx) + 1, 1);
             }
             cx = cx1;
         }
@@ -414,6 +430,7 @@ static inline uint32_t lanes_gt(uint32_t x, uint32_t t1)
 
 static inline uint32_t load32(const uint8_t *p)
 {
+    EPD_QUANT_TRACE(p, 4, 0);
     return *(const uint32_t *)(const void *)p;     // 4-byte aligned: checked by the caller
 }
 
@@ -422,6 +439,13 @@ static inline uint32_t load32(const uint8_t *p)
 // byte per panel row straight into PSRAM evicted its cache lines between two
 // columns, so every line was fetched again for each byte (device: 30 ms per
 // 3.97in frame instead of the 9 ms the reads alone take).
+// QW_ROWS panel rows are QW_ROWS bytes of each L8 row: one 64-byte cache
+// line. The tiles start on logical columns that are multiples of QW_ROWS, so
+// with an L8 buffer and stride aligned to the line (epd_lvgl_cfg_t.l8_line)
+// every tile reads whole lines and every line is read once. Otherwise a tile
+// straddles two lines per L8 row and the next tile, one full sweep of the
+// 1216 L8 rows later, fetches the shared one again (Plus: 2.0 instead of
+// 1.0 L8 line fills per line, recab #3440, test_host/bench_quant.c).
 enum { QW_ROWS = 64, QW_BYTES = 32 };
 _Static_assert(QW_ROWS * QW_BYTES <= QB_ROWS * QB_COLS, "the output tile shares s_block");
 
@@ -478,9 +502,12 @@ static void quant_word(const epd_quant_t *q, qword_t kind, bool inv, const uint8
         }
     }
     const int b0 = c.x / ppb, b1 = (c.x + c.w) / ppb;     // plane bytes [b0, b1)
-    for (int y = c.y; y < c.y + c.h; y += QW_ROWS) {
-        const int th = c.y + c.h - y < QW_ROWS ? c.y + c.h - y : QW_ROWS;     // a multiple of 4
+    for (int y = c.y, th; y < c.y + c.h; y += th) {
         const int lxy = lx0 + (y - c.y) * dlx;              // logical column of panel row y
+        // th: up to the next logical column that is a multiple of QW_ROWS
+        // (the core starts and ends on multiples of 4, so th is one too)
+        th = dlx > 0 ? ((lxy + QW_ROWS) & ~(QW_ROWS - 1)) - lxy : lxy + 1 - (lxy & ~(QW_ROWS - 1));
+        th = c.y + c.h - y < th ? c.y + c.h - y : th;
         const int lmin = dlx > 0 ? lxy : lxy - (th - 1);    // a multiple of 4
         // lane i of word g is tile row r0 + i * dlx
         const int r0 = dlx > 0 ? 0 : th - 1;
@@ -505,6 +532,7 @@ static void quant_word(const epd_quant_t *q, qword_t kind, bool inv, const uint8
                 }
             }
             for (int t = 0; t < th; t++) {
+                EPD_QUANT_TRACE(plane0 + (size_t)(y + t) * pan_stride + bb, nb, 1);
                 memcpy(plane0 + (size_t)(y + t) * pan_stride + bb, tile + t * QW_BYTES, (size_t)nb);
             }
         }

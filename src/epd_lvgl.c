@@ -106,10 +106,15 @@ lv_display_t *epd_lvgl_create(const epd_lvgl_cfg_t *cfg)
         return NULL;
     }
     glue_t *g = calloc(1, sizeof(*g));
-    // LVGL may pad rows (LV_DRAW_BUF_STRIDE_ALIGN): use its stride, not the width
-    const size_t stride = lv_draw_buf_width_to_stride(cfg->hor_res, LV_COLOR_FORMAT_L8);
+    // LVGL may pad rows (LV_DRAW_BUF_STRIDE_ALIGN): use its stride, not the
+    // width, padded further to whole cache lines when asked (l8_line)
+    size_t stride = lv_draw_buf_width_to_stride(cfg->hor_res, LV_COLOR_FORMAT_L8);
+    const size_t line = cfg->l8_line > 4 ? cfg->l8_line : 4;
+    if (cfg->l8_line) {
+        stride = (stride + line - 1) / line * line;
+    }
     const size_t size = stride * cfg->ver_res;
-    uint8_t *l8 = heap_caps_aligned_alloc(4, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *l8 = heap_caps_aligned_alloc(line, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!g || !l8) {
         ESP_LOGE(TAG, "no memory for the %u B L8 buffer", (unsigned)size);
         free(g);
@@ -127,13 +132,14 @@ lv_display_t *epd_lvgl_create(const epd_lvgl_cfg_t *cfg)
         return NULL;
     }
     lv_display_set_color_format(disp, LV_COLOR_FORMAT_L8);
-    lv_display_set_buffers(disp, l8, NULL, size, LV_DISPLAY_RENDER_MODE_DIRECT);
+    lv_display_set_buffers_with_stride(disp, l8, NULL, size, (uint32_t)stride, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_driver_data(disp, g);
     lv_display_set_flush_cb(disp, flush_cb);
     lv_display_add_event_cb(disp, event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
     lv_display_add_event_cb(disp, event_cb, LV_EVENT_REFR_START, NULL);
     lv_display_add_event_cb(disp, event_cb, LV_EVENT_REFR_READY, NULL);
-    ESP_LOGI(TAG, "L8 DIRECT %ux%u, buffer %u B in PSRAM", cfg->hor_res, cfg->ver_res, (unsigned)size);
+    ESP_LOGI(TAG, "L8 DIRECT %ux%u, stride %u, buffer %u B in PSRAM", cfg->hor_res, cfg->ver_res, (unsigned)stride,
+             (unsigned)size);
     return disp;
 }
 

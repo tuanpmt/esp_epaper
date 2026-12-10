@@ -125,11 +125,11 @@ static void test_block_eink4_formats(void)
 // Plus: L8 684x1216 portrait, E0470 1216x684, GRAY4
 static void test_block_plus_formats(void)
 {
-    const size_t l8_strides[] = {684, 688};
+    const size_t l8_strides[] = {684, 688, 704};     // 704: the line-aligned stride (l8_line 64, #3440)
     const size_t pan_strides[] = {608, 611};
     int bad = 0;
     for (int inv = 0; inv < 2; inv++) {
-        for (size_t s = 0; s < 2; s++) {
+        for (size_t s = 0; s < 3; s++) {
             for (size_t p = 0; p < 2; p++) {
                 const qcase_t c = {684, 1216, 1216, 684, l8_strides[s], pan_strides[p],
                                    p ? EPD_ROT_270 : EPD_ROT_90, s == 1, false, EPD_Q_GRAY4, inv != 0, 0};

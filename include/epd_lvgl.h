@@ -32,6 +32,11 @@ typedef struct {
     // on two cores (epd_wf_mt_quant_rect)
     void (*quant_rect)(const epd_quant_t *q, const uint8_t *l8, size_t l8_stride, epd_rect_t logical,
                        uint8_t *plane0, uint8_t *plane1, size_t pan_stride);
+    // L8 rows padded to a multiple of this many bytes, buffer aligned to it
+    // (a power of two; 0: LVGL's stride). 64 = one PSRAM cache line: with a
+    // 90 / 270 rotation the quantizer's tiles then read whole lines, each
+    // line once (recab #3440: a third less PSRAM traffic per frame).
+    uint8_t l8_line;
 } epd_lvgl_cfg_t;
 
 #define EPD_LVGL_MAX_RECTS 8

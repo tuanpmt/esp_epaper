@@ -43,4 +43,15 @@ run_test test_par_run src/epd_par_run.c test_host/test_par_run.c
 run_test test_ghost src/epd_ghost.c test_host/test_ghost.c
 run_test test_plane src/epd_plane.c test_host/test_plane.c
 
+# Plus full-frame quantization through a cache model: PSRAM traffic bound
+# (bench_quant.c; test_host/bench_quant.sh also times it at -O2)
+if [ -z "$FILTER" ] || [[ test_quant_cache == *"$FILTER"* ]]; then
+    if cc "${CFLAGS[@]}" "${INC[@]}" -include "$ROOT/test_host/quant_trace.h" "$ROOT/src/epd_quant.c" \
+        "$ROOT/test_host/bench_quant.c" -o "$OUT/test_quant_cache"; then
+        "$OUT/test_quant_cache" || STATUS=1
+    else
+        echo "BUILD FAIL test_quant_cache"; STATUS=1
+    fi
+fi
+
 exit $STATUS
